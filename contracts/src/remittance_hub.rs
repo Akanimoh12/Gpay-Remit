@@ -165,6 +165,12 @@ pub enum DataKey {
     /// Fee charged when escrow `id` was funded (so a later fee-rate change
     /// cannot make release over- or under-pay).
     EscrowFee(u64),
+    /// Idempotency cache: maps key to result (remittance_id).
+    IdempotencyResult(String),
+    /// Expiration time for idempotency key.
+    IdempotencyExpiry(String),
+    /// Idempotency key expiration window (seconds).
+    IdempotencyTTL,
 }
 
 #[derive(Clone)]
@@ -639,6 +645,79 @@ impl RemittanceHubContract {
 
     pub fn get_aml_flag(env: Env, remittance_id: u64) -> Option<AmlScreeningResult> {
         env.storage().persistent().get(&AmlKey::Flag(remittance_id))
+    }
+
+    pub fn set_idempotency_ttl(
+        env: Env,
+        caller: Address,
+        ttl_seconds: u64,
+    ) -> Result<(), RemittanceError> {
+        Self::require_admin(&env, &caller, RemittanceError::Unauthorized)?;
+        env.storage()
+            .persistent()
+            .set(&DataKey::IdempotencyTTL, &ttl_seconds);
+        Ok(())
+    }
+
+    pub fn get_idempotency_ttl(env: Env) -> u64 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::IdempotencyTTL)
+            .unwrap_or(86400)
+    }
+
+    pub fn send_remittance_idempotent(
+        env: Env,
+        from: Address,
+        to: Address,
+        amount: i128,
+        currency: Symbol,
+        idempotency_key: String,
+    ) -> Result<u64, RemittanceError> {
+        if upgradeable::is_paused(&env) {
+            return Err(RemittanceError::ContractPaused);
+        }
+        from.require_auth();
+        Self::enforce_rate_limit(&env, &from, FunctionType::Remittance)?;
+
+        let now = env.ledger().timestamp();
+        let ttl = Self::get_idempotency_ttl(env.clone());
+
+        let expiry: Option<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::IdempotencyExpiry(idempotency_key.clone()));
+
+        if let Some(exp) = expiry {
+            if now < exp {
+                if let Some(result) = env
+                    .storage()
+                    .persistent()
+                    .get::<_, u64>(&DataKey::IdempotencyResult(idempotency_key))
+                {
+                    return Ok(result);
+                }
+            } else {
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::IdempotencyExpiry(idempotency_key.clone()));
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::IdempotencyResult(idempotency_key.clone()));
+            }
+        }
+
+        let result = Self::send_remittance(env.clone(), from, to, amount, currency)?;
+
+        env.storage().persistent().set(
+            &DataKey::IdempotencyExpiry(idempotency_key.clone()),
+            &(now + ttl),
+        );
+        env.storage()
+            .persistent()
+            .set(&DataKey::IdempotencyResult(idempotency_key), &result);
+
+        Ok(result)
     }
 
     pub fn send_remittance(

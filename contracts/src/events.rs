@@ -39,6 +39,7 @@ pub struct GpayEvent {
     pub amount: i128,
     pub status: Symbol,
     pub data: EventData,
+    pub contract_version: u32,
 }
 
 pub fn emit(
@@ -51,6 +52,7 @@ pub fn emit(
     status: Symbol,
     #[allow(unused_variables)] data: EventData,
 ) {
+    let contract_version = crate::upgradeable::get_version(env);
     #[cfg(not(test))]
     {
         env.events().publish(
@@ -62,12 +64,12 @@ pub fn emit(
                 amount,
                 status,
                 data,
+                contract_version,
             },
         );
     }
     #[cfg(test)]
     {
-        // In test mode, publish a simpler event structure
         env.events().publish(
             (symbol_short!("gpayremit"), component, action, id),
             (
@@ -76,6 +78,7 @@ pub fn emit(
                 actor.clone(),
                 amount,
                 status,
+                contract_version,
             ),
         );
     }

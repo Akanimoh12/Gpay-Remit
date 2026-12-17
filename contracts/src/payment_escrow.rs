@@ -500,6 +500,8 @@ pub enum DataKey {
     NotificationHooks(u64),
     NotificationHistory(u64),
     RecurringCounter,
+    CollectedFees,
+    FeesByType(FeeType),
 }
 
 #[contract]
@@ -802,6 +804,78 @@ impl PaymentEscrowContract {
         );
 
         Ok(())
+    }
+
+    pub fn withdraw_fees(
+        env: Env,
+        admin: Address,
+        fee_type: FeeType,
+        token_address: Address,
+    ) -> Result<i128, Error> {
+        admin.require_auth();
+
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        if admin != stored_admin {
+            return Err(Error::Unauthorized);
+        }
+
+        let fee_destination = Self::fee_destination(&env, &admin);
+        let collected = env
+            .storage()
+            .instance()
+            .get(&DataKey::FeesByType(fee_type))
+            .unwrap_or(0i128);
+
+        if collected <= 0 {
+            return Ok(0);
+        }
+
+        let token_client = token::Client::new(&env, &token_address);
+        let contract_address = env.current_contract_address();
+        token_client.transfer(&contract_address, &fee_destination, &collected);
+
+        env.storage()
+            .instance()
+            .set(&DataKey::FeesByType(fee_type), &0i128);
+
+        let total_collected: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::CollectedFees)
+            .unwrap_or(0i128);
+        let new_total = total_collected
+            .checked_sub(collected)
+            .ok_or(Error::ArithmeticOverflow)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::CollectedFees, &new_total);
+
+        events::emit(
+            &env,
+            symbol_short!("escrow"),
+            symbol_short!("fee_wth"),
+            0,
+            &admin,
+            collected,
+            symbol_short!("na"),
+            EventData::AdminAction(symbol_short!("fee_wth")),
+        );
+
+        Ok(collected)
+    }
+
+    pub fn get_collected_fees(env: Env, fee_type: FeeType) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::FeesByType(fee_type))
+            .unwrap_or(0i128)
+    }
+
+    pub fn get_total_collected_fees(env: Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::CollectedFees)
+            .unwrap_or(0i128)
     }
 
     /// Enforces the rate limit for `caller` and returns the admin address

@@ -44,10 +44,20 @@ pub enum UpgradeDataKey {
     StagedWasm,
     /// WASM hash that was staged by the upgrade before the last one.
     PreviousWasm,
+    /// Timelock delay in seconds (configurable by admin).
+    TimelockDelay,
+    /// Timestamp when the upgrade becomes executable.
+    UpgradeReadyTime,
+    /// WASM hash proposed for upgrade (waiting for timelock).
+    ProposedWasm,
+    /// true if an upgrade has been proposed but not yet executable.
+    UpgradeProposed,
 }
 
 /// Initial version written during contract initialization.
 pub const CONTRACT_VERSION: u32 = 1;
+/// Default timelock delay (48 hours in seconds).
+pub const DEFAULT_TIMELOCK_DELAY: u64 = 48 * 60 * 60;
 
 // ---------------------------------------------------------------------------
 // Read helpers
@@ -86,6 +96,30 @@ pub fn is_migration_pending(env: &Env) -> bool {
         .instance()
         .get(&UpgradeDataKey::MigrationPending)
         .unwrap_or(false)
+}
+
+/// Get the configured timelock delay in seconds (0 means disabled).
+pub fn get_timelock_delay(env: &Env) -> u64 {
+    env.storage()
+        .instance()
+        .get(&UpgradeDataKey::TimelockDelay)
+        .unwrap_or(DEFAULT_TIMELOCK_DELAY)
+}
+
+/// Check if an upgrade is currently proposed and waiting.
+pub fn is_upgrade_proposed(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get(&UpgradeDataKey::UpgradeProposed)
+        .unwrap_or(false)
+}
+
+/// Get the timestamp when pending upgrade becomes executable (0 if none pending).
+pub fn get_upgrade_ready_time(env: &Env) -> u64 {
+    env.storage()
+        .instance()
+        .get(&UpgradeDataKey::UpgradeReadyTime)
+        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -271,4 +305,105 @@ pub fn rollback(env: &Env, admin: &Address) -> Result<u32, UpgradeError> {
         .publish((symbol_short!("rollback"),), (restored, previous_wasm));
 
     Ok(restored)
+}
+
+/// Set or update the timelock delay. Admin-only.
+pub fn set_timelock_delay(env: &Env, admin: &Address, delay_seconds: u64) -> Result<(), UpgradeError> {
+    admin.require_auth();
+    env.storage()
+        .instance()
+        .set(&UpgradeDataKey::TimelockDelay, &delay_seconds);
+    env.events()
+        .publish((symbol_short!("timelock"),), delay_seconds);
+    Ok(())
+}
+
+/// Propose an upgrade that will execute after the timelock delay. Admin-only.
+pub fn propose_upgrade(
+    env: &Env,
+    admin: &Address,
+    new_wasm_hash: BytesN<32>,
+) -> Result<u64, UpgradeError> {
+    admin.require_auth();
+
+    if is_upgrade_proposed(env) {
+        return Err(UpgradeError::UpgradeFailed);
+    }
+
+    let storage = env.storage().instance();
+    let delay = get_timelock_delay(env);
+    let ready_time = env.ledger().timestamp() + delay;
+
+    storage.set(&UpgradeDataKey::ProposedWasm, &new_wasm_hash);
+    storage.set(&UpgradeDataKey::UpgradeReadyTime, &ready_time);
+    storage.set(&UpgradeDataKey::UpgradeProposed, &true);
+
+    env.events().publish(
+        (symbol_short!("prop_upg"),),
+        (new_wasm_hash, ready_time),
+    );
+
+    Ok(ready_time)
+}
+
+/// Execute a proposed upgrade (only callable after timelock expires). Admin-only.
+pub fn execute_upgrade(env: &Env, admin: &Address) -> Result<(), UpgradeError> {
+    admin.require_auth();
+
+    if !is_upgrade_proposed(env) {
+        return Err(UpgradeError::NothingToRollback);
+    }
+
+    let ready_time = get_upgrade_ready_time(env);
+    if env.ledger().timestamp() < ready_time {
+        return Err(UpgradeError::UpgradeFailed);
+    }
+
+    let storage = env.storage().instance();
+    let proposed_hash: BytesN<32> = storage
+        .get(&UpgradeDataKey::ProposedWasm)
+        .ok_or(UpgradeError::UpgradeFailed)?;
+
+    let current_version = get_version(env);
+    let target_version = current_version
+        .checked_add(1)
+        .ok_or(UpgradeError::UpgradeFailed)?;
+
+    storage.set(&UpgradeDataKey::PreviousVersion, &current_version);
+    storage.set(&UpgradeDataKey::MigrationVersion, &current_version);
+    if let Some(prev) = storage.get::<_, BytesN<32>>(&UpgradeDataKey::StagedWasm) {
+        storage.set(&UpgradeDataKey::PreviousWasm, &prev);
+    }
+    storage.set(&UpgradeDataKey::StagedWasm, &proposed_hash);
+    storage.set(&UpgradeDataKey::Paused, &true);
+    storage.set(&UpgradeDataKey::MigrationPending, &true);
+    storage.set(&UpgradeDataKey::Version, &target_version);
+    storage.set(&UpgradeDataKey::UpgradeProposed, &false);
+    storage.remove(&UpgradeDataKey::ProposedWasm);
+    storage.remove(&UpgradeDataKey::UpgradeReadyTime);
+
+    env.events().publish(
+        (symbol_short!("upgraded"),),
+        (target_version, proposed_hash),
+    );
+
+    Ok(())
+}
+
+/// Cancel a pending upgrade before timelock expires. Admin-only.
+pub fn cancel_upgrade(env: &Env, admin: &Address) -> Result<(), UpgradeError> {
+    admin.require_auth();
+
+    if !is_upgrade_proposed(env) {
+        return Err(UpgradeError::NothingToRollback);
+    }
+
+    let storage = env.storage().instance();
+    storage.set(&UpgradeDataKey::UpgradeProposed, &false);
+    storage.remove(&UpgradeDataKey::ProposedWasm);
+    storage.remove(&UpgradeDataKey::UpgradeReadyTime);
+
+    env.events().publish((symbol_short!("canc_upg"),), ());
+
+    Ok(())
 }
