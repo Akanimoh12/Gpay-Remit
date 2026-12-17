@@ -185,6 +185,7 @@ func registerRoutes(router *gin.Engine, db, readDB *gorm.DB, cfg *config.Config)
 	router.GET("/graphql/playground", gqlServer.PlaygroundHandler())
 	router.POST("/graphql", gqlServer.QueryHandler())
 	router.GET("/graphql", gqlServer.PlaygroundHandler())
+	router.GET("/graphql/ws", gqlServer.SubscriptionHandler())
 
 	api := router.Group("/api/v1")
 	{

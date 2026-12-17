@@ -86,6 +86,7 @@ pub enum PauseStorageKey {
     Config,
     ActiveVote,
     PauseState,
+    FunctionPause(Symbol),
 }
 
 // ---------------------------------------------------------------------------
@@ -502,6 +503,62 @@ pub fn get_active_vote(env: &Env) -> Option<PauseVote> {
 /// Get the current pause state.
 pub fn get_pause_state(env: &Env) -> bool {
     is_paused(env)
+}
+
+/// Admin-only pause for one named contract function.
+pub fn pause_function(
+    env: &Env,
+    admin: &Address,
+    fn_name: Symbol,
+) -> Result<(), PauseError> {
+    admin.require_auth();
+    let config: PauseConfig = env
+        .storage()
+        .persistent()
+        .get(&PauseStorageKey::Config)
+        .ok_or(PauseError::Unauthorized)?;
+    if *admin != config.admin {
+        return Err(PauseError::Unauthorized);
+    }
+
+    env.storage()
+        .persistent()
+        .set(&PauseStorageKey::FunctionPause(fn_name.clone()), &true);
+    env.events()
+        .publish((symbol_short!("fn_paused"), fn_name.clone()), true);
+    Ok(())
+}
+
+/// Admin-only unpause for one named contract function.
+pub fn unpause_function(
+    env: &Env,
+    admin: &Address,
+    fn_name: Symbol,
+) -> Result<(), PauseError> {
+    admin.require_auth();
+    let config: PauseConfig = env
+        .storage()
+        .persistent()
+        .get(&PauseStorageKey::Config)
+        .ok_or(PauseError::Unauthorized)?;
+    if *admin != config.admin {
+        return Err(PauseError::Unauthorized);
+    }
+
+    env.storage()
+        .persistent()
+        .set(&PauseStorageKey::FunctionPause(fn_name.clone()), &false);
+    env.events()
+        .publish((symbol_short!("fn_paused"), fn_name.clone()), false);
+    Ok(())
+}
+
+/// Check a named function pause flag. Call this at the start of the function.
+pub fn is_function_paused(env: &Env, fn_name: &Symbol) -> bool {
+    env.storage()
+        .persistent()
+        .get(&PauseStorageKey::FunctionPause(fn_name.clone()))
+        .unwrap_or(false)
 }
 
 #[cfg(test)]

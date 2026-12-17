@@ -6,17 +6,21 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Gpay-Remit/gpay-remit/config"
 	"github.com/Gpay-Remit/gpay-remit/models"
 	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
 	"gorm.io/gorm"
 )
 
 type Server struct {
-	db  *gorm.DB
-	cfg *config.Config
+	db          *gorm.DB
+	cfg         *config.Config
+	subMu       sync.RWMutex
+	subscribers map[*websocket.Conn]chan []byte
 }
 
 const (
@@ -134,8 +138,145 @@ func isGraphQLKeyword(name string) bool {
 
 func NewServer(db *gorm.DB, cfg *config.Config) *Server {
 	return &Server{
-		db:  db,
-		cfg: cfg,
+		db:          db,
+		cfg:         cfg,
+		subscribers: make(map[*websocket.Conn]chan []byte),
+	}
+}
+
+var subscriptionUpgrader = websocket.Upgrader{
+	ReadBufferSize:  1024,
+	WriteBufferSize: 1024,
+	CheckOrigin: func(r *http.Request) bool {
+		return true
+	},
+	Subprotocols: []string{"graphql-transport-ws"},
+}
+
+// SubscriptionHandler provides GraphQL-over-WebSocket subscriptions using the
+// graphql-transport-ws protocol.
+func (s *Server) SubscriptionHandler() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		conn, err := subscriptionUpgrader.Upgrade(c.Writer, c.Request, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		messages := make(chan []byte, 16)
+		s.subMu.Lock()
+		s.subscribers[conn] = messages
+		s.subMu.Unlock()
+		defer func() {
+			s.subMu.Lock()
+			delete(s.subscribers, conn)
+			s.subMu.Unlock()
+		}()
+
+		go func() {
+			for message := range messages {
+				_ = conn.WriteMessage(websocket.TextMessage, message)
+			}
+		}()
+
+		for {
+			_, payload, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var envelope struct {
+				ID      string                 `json:"id"`
+				Type    string                 `json:"type"`
+				Payload map[string]interface{} `json:"payload"`
+			}
+			if err := json.Unmarshal(payload, &envelope); err != nil {
+				continue
+			}
+			switch envelope.Type {
+			case "connection_init":
+				s.writeSubscriptionMessage(conn, map[string]interface{}{"type": "connection_ack"})
+			case "subscribe":
+				s.writeSubscriptionMessage(conn, map[string]interface{}{
+					"type": "next",
+					"id": envelope.ID,
+					"payload": map[string]interface{}{
+						"data": map[string]interface{}{
+							"remittanceStatusChanged": RemittanceStatusChangedPayload{},
+						},
+					},
+				})
+				go s.streamRemittanceStatus(conn, envelope)
+			case "complete":
+				s.writeSubscriptionMessage(conn, map[string]interface{}{"type": "complete", "id": envelope.ID})
+			case "ping":
+				s.writeSubscriptionMessage(conn, map[string]interface{}{"type": "pong"})
+			}
+		}
+	}
+}
+
+func (s *Server) writeSubscriptionMessage(conn *websocket.Conn, payload interface{}) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	s.subMu.RLock()
+	messages, ok := s.subscribers[conn]
+	s.subMu.RUnlock()
+	if ok {
+		select {
+		case messages <- data:
+		default:
+		}
+	}
+
+	func (s *Server) streamRemittanceStatus(conn *websocket.Conn, envelope struct {
+		ID      string                 `json:"id"`
+		Type    string                 `json:"type"`
+		Payload map[string]interface{} `json:"payload"`
+	}) {
+		remittanceID := ""
+		if variables, ok := envelope.Payload["variables"].(map[string]interface{}); ok {
+			if value, ok := variables["remittanceId"].(string); ok {
+				remittanceID = value
+			}
+		}
+
+		lastStatus := ""
+		lastTxHash := ""
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			var payment models.Payment
+			query := s.db
+			if remittanceID != "" {
+				query = query.Where("id = ?", remittanceID).First(&payment)
+			} else {
+				query = query.Order("updated_at DESC").First(&payment)
+			}
+			if query.Error != nil {
+				continue
+			}
+			if payment.Status == lastStatus && payment.TxHash == lastTxHash {
+				continue
+			}
+			lastStatus = payment.Status
+			lastTxHash = payment.TxHash
+			s.writeSubscriptionMessage(conn, map[string]interface{}{
+				"type": "next",
+				"id": envelope.ID,
+				"payload": map[string]interface{}{
+					"data": map[string]interface{}{
+						"remittanceStatusChanged": RemittanceStatusChangedPayload{
+							RemittanceID: fmt.Sprintf("%d", payment.ID),
+							Status:       payment.Status,
+							TxHash:       payment.TxHash,
+							UpdatedAt:    payment.UpdatedAt.Format(time.RFC3339),
+						},
+					},
+				},
+			})
+		}
 	}
 }
 

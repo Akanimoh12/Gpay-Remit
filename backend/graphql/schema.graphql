@@ -70,3 +70,14 @@ type Mutation {
     deleteContact(id: ID!): Boolean!
     createPayment(input: CreatePaymentInput!): Payment!
 }
+
+type RemittanceStatusChangedPayload {
+    remittanceId: ID!
+    status: String!
+    txHash: String
+    updatedAt: String!
+}
+
+type Subscription {
+    remittanceStatusChanged(remittanceId: ID): RemittanceStatusChangedPayload!
+}

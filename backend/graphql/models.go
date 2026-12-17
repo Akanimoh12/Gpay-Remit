@@ -64,3 +64,10 @@ type RequestBody struct {
 	OperationName string                 `json:"operationName,omitempty"`
 	Variables     map[string]interface{} `json:"variables,omitempty"`
 }
+
+type RemittanceStatusChangedPayload struct {
+	RemittanceID string `json:"remittanceId"`
+	Status       string `json:"status"`
+	TxHash       string `json:"txHash,omitempty"`
+	UpdatedAt    string `json:"updatedAt"`
+}
