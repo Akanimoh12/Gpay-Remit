@@ -1,4 +1,4 @@
-use soroban_sdk::{contracttype, symbol_short, Address, Env};
+use soroban_sdk::{contracttype, symbol_short, Address, Env, Map};
 
 /// Rate limiting module for Gpay-Remit contracts.
 ///
@@ -38,6 +38,7 @@ pub struct RateLimitEntry {
 pub enum RateLimitKey {
     Config(FunctionType),
     GlobalConfig(FunctionType),
+    FunctionLimits,
     Exempt(Address),
     UserLimit(Address, FunctionType),
     GlobalCount(FunctionType),
@@ -65,7 +66,19 @@ pub fn check_rate_limit(
         None => return true, // No config set, allow all
     };
 
-    if !config.enabled {
+    let function_limit = env
+        .storage()
+        .instance()
+        .get::<_, Map<FunctionType, u32>>(&RateLimitKey::FunctionLimits)
+        .and_then(|limits| limits.get(function_type))
+        .unwrap_or(config.max_count);
+
+    let effective_config = RateLimitConfig {
+        max_count: function_limit,
+        ..config
+    };
+
+    if !effective_config.enabled {
         return true;
     }
 
@@ -93,13 +106,13 @@ pub fn check_rate_limit(
 
     match entry {
         Some(mut e) => {
-            if now.saturating_sub(e.window_start) >= config.interval {
+            if now.saturating_sub(e.window_start) >= effective_config.interval {
                 // Window expired, reset
                 e.count = 1;
                 e.window_start = now;
                 e.last_call_time = now;
                 env.storage().temporary().set(&user_key, &e);
-            } else if e.count >= config.max_count {
+            } else if e.count >= effective_config.max_count {
                 // Rate limit exceeded
                 env.events().publish(
                     (symbol_short!("rl_hit"),),
@@ -195,6 +208,30 @@ pub fn get_global_config(env: &Env, function_type: FunctionType) -> Option<RateL
     env.storage()
         .instance()
         .get(&RateLimitKey::GlobalConfig(function_type))
+}
+
+/// Set a function-specific maximum for a user rate-limit window.
+pub fn set_function_limit(env: &Env, function_type: FunctionType, max_count: u32) {
+    let mut limits: Map<FunctionType, u32> = env
+        .storage()
+        .instance()
+        .get(&RateLimitKey::FunctionLimits)
+        .unwrap_or_else(|| Map::new(env));
+    limits.set(function_type, max_count);
+    env.storage()
+        .instance()
+        .set(&RateLimitKey::FunctionLimits, &limits);
+    env.events()
+        .publish((symbol_short!("rl_flim"), function_type), max_count);
+}
+
+/// Get the function-specific maximum. Falls back to the function's config.
+pub fn get_function_limit(env: &Env, function_type: FunctionType) -> Option<u32> {
+    env.storage()
+        .instance()
+        .get::<_, Map<FunctionType, u32>>(&RateLimitKey::FunctionLimits)
+        .and_then(|limits| limits.get(function_type))
+        .or_else(|| get_config(env, function_type).map(|config| config.max_count))
 }
 
 /// Set or remove rate limit exemption for an address.

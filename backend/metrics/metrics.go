@@ -64,6 +64,24 @@ var (
 		},
 		[]string{"reason", "component"},
 	)
+
+	ContractStorageEntries = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: "gpay_remit",
+			Name:      "contract_storage_entries",
+			Help:      "Current number of tracked contract storage entries.",
+		},
+		[]string{"contract"},
+	)
+
+	ContractStorageThresholdExceeded = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "gpay_remit",
+			Name:      "contract_storage_threshold_exceeded_total",
+			Help:      "Storage threshold alerts emitted for contracts.",
+		},
+		[]string{"contract"},
+	)
 )
 
 var (
@@ -191,6 +209,8 @@ func init() {
 		RedisHitsTotal,
 		RedisMissesTotal,
 		WebhookDeliveriesTotal,
+		ContractStorageEntries,
+		ContractStorageThresholdExceeded,
 	)
 }
 
@@ -225,6 +245,15 @@ func RecordRedisMiss() {
 // RecordWebhookDelivery records a webhook delivery attempt outcome.
 func RecordWebhookDelivery(status, event string) {
 	WebhookDeliveriesTotal.WithLabelValues(status, event).Inc()
+}
+
+// RecordContractStorage updates the storage gauge and increments the threshold
+// alert counter when a contract's tracked entry count exceeds its threshold.
+func RecordContractStorage(contract string, entries, threshold uint64) {
+	ContractStorageEntries.WithLabelValues(contract).Set(float64(entries))
+	if entries > threshold {
+		ContractStorageThresholdExceeded.WithLabelValues(contract).Inc()
+	}
 }
 
 // RecordHTTPRequest updates HTTP request counters and duration histograms.

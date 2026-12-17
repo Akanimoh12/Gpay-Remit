@@ -8,6 +8,7 @@ pub mod oracle;
 pub mod payment_escrow;
 pub mod rate_limit;
 pub mod remittance_hub;
+pub mod storage;
 pub mod upgradeable;
 
 pub use aml::MockAmlOracleContract;

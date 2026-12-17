@@ -4481,6 +4481,42 @@ impl PaymentEscrowContract {
         rate_limit::get_config(&env, function_type)
     }
 
+    pub fn set_function_rate_limit(
+        env: Env,
+        caller: Address,
+        function_type: rate_limit::FunctionType,
+        max_count: u32,
+    ) -> Result<(), Error> {
+        caller.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        if caller != stored_admin {
+            return Err(Error::UnauthorizedCaller);
+        }
+        rate_limit::set_function_limit(&env, function_type, max_count);
+        Ok(())
+    }
+
+    pub fn get_function_rate_limit(
+        env: Env,
+        function_type: rate_limit::FunctionType,
+    ) -> Option<u32> {
+        rate_limit::get_function_limit(&env, function_type)
+    }
+
+    pub fn get_storage_size(env: Env) -> u32 {
+        crate::storage::get_storage_size(&env)
+    }
+
+    pub fn set_storage_threshold(env: Env, caller: Address, threshold: u32) -> Result<(), Error> {
+        caller.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        if caller != stored_admin {
+            return Err(Error::UnauthorizedCaller);
+        }
+        crate::storage::set_storage_threshold(&env, threshold);
+        Ok(())
+    }
+
     pub fn set_global_rate_limit_config(
         env: Env,
         caller: Address,
